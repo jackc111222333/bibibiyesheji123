@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Environments / caches
+.conda_env/
+.torch-cache/
+.idea/
+.vscode/
+
+# Django runtime
+backend/db.sqlite3
+backend/logs/
+backend/media/
+backend/runserver_stdout.log
+backend/runserver_stderr.log
+
+# Training artifacts and datasets
+backend/training_runs/
+dataset/
+third_party/cartoongan_test/
+third_party/whitebox_pytorch/
+
+# Local documents and archives
+*.zip
+*.doc
+*.docx
+文献资料/
+前期文档终稿/
+
+# OS junk
+Thumbs.db
+Desktop.ini

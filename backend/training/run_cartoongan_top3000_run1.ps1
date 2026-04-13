@@ -1,0 +1,3 @@
+﻿$env:TORCH_HOME='E:\毕业设计\.torch-cache'
+Set-Location 'E:\毕业设计'
+& 'E:\毕业设计\.conda_env\python.exe' 'backend\training\cartoongan_adversarial_finetune.py' --photo-train 'dataset\photo_content_hayao\train' --photo-val 'dataset\photo_content_hayao\val' --comic-train 'dataset\comic_style_top3000\train' --pretrained-weight 'backend\weights\cartoongan_paprika.pth' --output-dir 'backend\training_runs\cartoongan_adv_top3000_run1' --image-size 256 --batch-size 4 --epochs 20 --generator-lr 1e-4 --discriminator-lr 4e-4 --adv-weight 1.0 --content-weight 1.5 --style-weight 4.0 --tv-weight 1e-4 --log-interval 25 --skip-image-validation

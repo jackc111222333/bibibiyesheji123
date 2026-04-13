@@ -1,0 +1,43 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>图像与视频卡通化系统</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main class="page">
+    <section class="hero">
+      <p class="eyebrow">Graduation Project</p>
+      <h1>图像及视频卡通化处理系统</h1>
+      <p class="subtitle">基于风格迁移与计算机视觉的最小可运行原型</p>
+    </section>
+    <section class="panel">
+      <div class="field">
+        <label>媒体类型</label>
+        <select id="mediaType">
+          <option value="image">图像</option>
+          <option value="video">视频</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>模型</label>
+        <select id="modelName">
+          <option value="opencv_cartoon">OpenCV Cartoon Baseline</option>
+          <option value="animegan">AnimeGAN（预留）</option>
+          <option value="cartoongan">CartoonGAN（预留）</option>
+          <option value="whitebox">White-box（预留）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>文件</label>
+        <input id="fileInput" type="file" />
+      </div>
+      <button id="submitBtn">提交处理</button>
+      <pre id="resultBox">等待提交...</pre>
+    </section>
+  </main>
+  <script src="./app.js"></script>
+</body>
+</html>

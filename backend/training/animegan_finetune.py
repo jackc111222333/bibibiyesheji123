@@ -1,0 +1,289 @@
+﻿from __future__ import annotations
+
+import argparse
+import random
+import sys
+import time
+from dataclasses import dataclass
+from itertools import cycle
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image, UnidentifiedImageError
+from torch import nn
+from torch.optim import Adam
+from torch.utils.data import DataLoader, Dataset
+from torchvision import models, transforms, utils as vutils
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from apps.core.services.animegan_adapter import AnimeGenerator
+
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def is_valid_image(path: Path) -> bool:
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            image.convert('RGB')
+        return True
+    except (UnidentifiedImageError, OSError, ValueError):
+        return False
+
+
+class ImageFolderDataset(Dataset):
+    def __init__(self, root: Path, image_size: int, training: bool = True) -> None:
+        self.root = root
+        candidates = [path for path in root.iterdir() if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS]
+        self.files = [path for path in sorted(candidates) if is_valid_image(path)]
+        self.invalid_files = [str(path) for path in sorted(candidates) if path not in self.files]
+        if self.invalid_files:
+            print(f'[dataset] skipped {len(self.invalid_files)} invalid files from {root}')
+            for file in self.invalid_files[:10]:
+                print(f'  - {file}')
+        if not self.files:
+            raise ValueError(f'No valid images found in {root}')
+
+        transform_steps = [
+            transforms.Resize((image_size, image_size), interpolation=transforms.InterpolationMode.BICUBIC),
+        ]
+        if training:
+            transform_steps.append(transforms.RandomHorizontalFlip(p=0.5))
+        transform_steps.extend(
+            [
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+            ]
+        )
+        self.transform = transforms.Compose(transform_steps)
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        image = Image.open(self.files[index]).convert('RGB')
+        return self.transform(image)
+
+
+class VGGFeatureExtractor(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        weights = models.VGG19_Weights.IMAGENET1K_V1
+        features = models.vgg19(weights=weights).features.eval()
+        for param in features.parameters():
+            param.requires_grad = False
+        self.blocks = nn.ModuleList(
+            [
+                features[:4],
+                features[4:9],
+                features[9:18],
+                features[18:27],
+            ]
+        )
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        x = (x * 0.5 + 0.5).clamp(0.0, 1.0)
+        x = (x - self.mean) / self.std
+        outputs: list[torch.Tensor] = []
+        for block in self.blocks:
+            x = block(x)
+            outputs.append(x)
+        return outputs
+
+
+def gram_matrix(x: torch.Tensor) -> torch.Tensor:
+    b, c, h, w = x.shape
+    features = x.view(b, c, h * w)
+    gram = torch.bmm(features, features.transpose(1, 2))
+    return gram / (c * h * w)
+
+
+def total_variation_loss(x: torch.Tensor) -> torch.Tensor:
+    loss_h = torch.mean(torch.abs(x[:, :, 1:, :] - x[:, :, :-1, :]))
+    loss_w = torch.mean(torch.abs(x[:, :, :, 1:] - x[:, :, :, :-1]))
+    return loss_h + loss_w
+
+
+@dataclass
+class LossWeights:
+    content: float = 0.3
+    style: float = 10.0
+    tv: float = 1e-4
+
+
+def append_log(log_path: Path, message: str) -> None:
+    print(message, flush=True)
+    with log_path.open('a', encoding='utf-8') as fp:
+        fp.write(message + '\n')
+
+
+def save_preview_grid(
+    generator: AnimeGenerator,
+    photo_batch: torch.Tensor,
+    epoch: int,
+    output_dir: Path,
+    device: torch.device,
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    generator.eval()
+    with torch.no_grad():
+        fake = generator(photo_batch.to(device)).cpu()
+    panel = torch.cat([photo_batch.cpu() * 0.5 + 0.5, fake * 0.5 + 0.5], dim=0)
+    vutils.save_image(panel, output_dir / f'epoch_{epoch:03d}.jpg', nrow=photo_batch.size(0))
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description='Lightweight AnimeGAN2 fine-tuning script')
+    parser.add_argument('--photo-train', type=Path, default=Path('dataset/photo_content/train'))
+    parser.add_argument('--photo-val', type=Path, default=Path('dataset/photo_content/val'))
+    parser.add_argument('--anime-train', type=Path, default=Path('dataset/anime_style/train'))
+    parser.add_argument('--pretrained-weight', type=Path, default=Path('backend/weights/animegan2_paprika.pt'))
+    parser.add_argument('--output-dir', type=Path, default=Path('backend/training_runs/animegan2_finetune'))
+    parser.add_argument('--image-size', type=int, default=384)
+    parser.add_argument('--batch-size', type=int, default=4)
+    parser.add_argument('--epochs', type=int, default=40)
+    parser.add_argument('--learning-rate', type=float, default=5e-5)
+    parser.add_argument('--content-weight', type=float, default=0.3)
+    parser.add_argument('--style-weight', type=float, default=10.0)
+    parser.add_argument('--tv-weight', type=float, default=1e-4)
+    parser.add_argument('--num-workers', type=int, default=0)
+    parser.add_argument('--log-interval', type=int, default=5)
+    parser.add_argument('--seed', type=int, default=20260316)
+    return parser
+
+
+def main() -> None:
+    args = build_argparser().parse_args()
+    seed_everything(args.seed)
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    checkpoints_dir = args.output_dir / 'checkpoints'
+    previews_dir = args.output_dir / 'previews'
+    log_path = args.output_dir / 'train.log'
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    previews_dir.mkdir(parents=True, exist_ok=True)
+    log_path.write_text('', encoding='utf-8')
+
+    photo_train = ImageFolderDataset(args.photo_train, args.image_size, training=True)
+    anime_train = ImageFolderDataset(args.anime_train, args.image_size, training=True)
+    photo_val = ImageFolderDataset(args.photo_val, args.image_size, training=False)
+
+    photo_loader = DataLoader(photo_train, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=True)
+    anime_loader = DataLoader(anime_train, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=True)
+    val_loader = DataLoader(photo_val, batch_size=min(4, len(photo_val)), shuffle=False, num_workers=0)
+
+    generator = AnimeGenerator().to(device)
+    state_dict = torch.load(str(args.pretrained_weight), map_location=device, weights_only=False)
+    generator.load_state_dict(state_dict)
+    optimizer = Adam(generator.parameters(), lr=args.learning_rate, betas=(0.5, 0.999))
+    feature_extractor = VGGFeatureExtractor().to(device)
+    loss_weights = LossWeights(
+        content=args.content_weight,
+        style=args.style_weight,
+        tv=args.tv_weight,
+    )
+
+    anime_iter = cycle(anime_loader)
+    val_batch = next(iter(val_loader))
+
+    append_log(log_path, f'[setup] device={device} image_size={args.image_size} batch_size={args.batch_size} epochs={args.epochs} lr={args.learning_rate}')
+    append_log(log_path, f'[setup] weights(content={loss_weights.content}, style={loss_weights.style}, tv={loss_weights.tv})')
+    append_log(log_path, f'[dataset] photo_train={len(photo_train)} anime_train={len(anime_train)} photo_val={len(photo_val)}')
+
+    for epoch in range(1, args.epochs + 1):
+        generator.train()
+        epoch_content = 0.0
+        epoch_style = 0.0
+        epoch_tv = 0.0
+        epoch_start = time.time()
+        total_batches = max(len(photo_loader), 1)
+
+        for batch_index, photo_batch in enumerate(photo_loader, start=1):
+            anime_batch = next(anime_iter)
+            photo_batch = photo_batch.to(device)
+            anime_batch = anime_batch.to(device)
+
+            fake_batch = generator(photo_batch)
+
+            photo_features = feature_extractor(photo_batch)
+            fake_features = feature_extractor(fake_batch)
+            anime_features = feature_extractor(anime_batch)
+
+            content_loss = F.l1_loss(fake_features[2], photo_features[2].detach())
+            style_loss = sum(
+                F.l1_loss(gram_matrix(fake_feature), gram_matrix(anime_feature).detach())
+                for fake_feature, anime_feature in zip(fake_features[:3], anime_features[:3])
+            )
+            tv_loss = total_variation_loss(fake_batch)
+
+            loss = (
+                loss_weights.content * content_loss
+                + loss_weights.style * style_loss
+                + loss_weights.tv * tv_loss
+            )
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+            epoch_content += float(content_loss.item())
+            epoch_style += float(style_loss.item())
+            epoch_tv += float(tv_loss.item())
+
+            if batch_index % args.log_interval == 0 or batch_index == total_batches:
+                elapsed = time.time() - epoch_start
+                step_message = (
+                    f'[train] epoch={epoch}/{args.epochs} batch={batch_index}/{total_batches} '
+                    f'content={epoch_content / batch_index:.4f} '
+                    f'style={epoch_style / batch_index:.4f} '
+                    f'tv={epoch_tv / batch_index:.4f} '
+                    f'elapsed={elapsed:.1f}s'
+                )
+                append_log(log_path, step_message)
+
+        batches = total_batches
+        epoch_elapsed = time.time() - epoch_start
+        summary = (
+            f'[epoch] epoch={epoch}/{args.epochs} '
+            f'weights(content={loss_weights.content:.4f},style={loss_weights.style:.4f},tv={loss_weights.tv:.6f}) '
+            f'content={epoch_content / batches:.4f} '
+            f'style={epoch_style / batches:.4f} '
+            f'tv={epoch_tv / batches:.4f} '
+            f'epoch_time={epoch_elapsed:.1f}s'
+        )
+        append_log(log_path, summary)
+
+        save_preview_grid(generator, val_batch, epoch, previews_dir, device)
+        torch.save(
+            {
+                'epoch': epoch,
+                'generator': generator.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'args': vars(args),
+            },
+            checkpoints_dir / f'animegan2_finetune_epoch_{epoch:03d}.pth',
+        )
+
+
+
+if __name__ == '__main__':
+    main()
